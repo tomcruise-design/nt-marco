@@ -6,77 +6,80 @@ const app = express();
 const TARGET = "https://nt.rarestudy.in";
 const PORT = process.env.PORT || 3000;
 
-// Helper: rewrite URLs in HTML attributes
-function rewriteUrl(url, req) {
-  if (!url) return url;
-  if (url.startsWith("data:") || url.startsWith("javascript:") || url.startsWith("#")) return url;
-  if (url.startsWith("//")) url = "https:" + url;
-  if (!url.startsWith("http")) {
-    url = TARGET + (url.startsWith("/") ? url : "/" + url);
-  }
-  // If it's an internal rarestudy URL, route it through our proxy
-  if (url.includes("rarestudy.in") || url.includes("rarestudy.site")) {
-    const path = url.replace(/https?:\/\/[^/]+/, "");
-    return `${req.protocol}://${req.get("host")}${path}`;
-  }
-  return url;
-}
-
-app.get("*", async (req, res) => {
+// Forward ALL requests (HTML + API + assets)
+app.use(async (req, res) => {
   try {
-    const targetUrl = TARGET + req.path + (req.url.includes("?") ? "?" + req.url.split("?")[1] : "");
+    const targetUrl = TARGET + req.url;
+
+    const headers = {
+      "User-Agent": "Mozilla/5.0 (Linux; Android 11) AppleWebKit/537.36 Chrome/120 Safari/537.36",
+      "Accept": req.headers["accept"] || "*/*",
+      "Accept-Language": "en-US,en;q=0.9",
+      "Referer": TARGET + "/",
+      "Origin": TARGET,
+    };
+
+    // Forward auth/cookie headers from client
+    if (req.headers["authorization"]) headers["authorization"] = req.headers["authorization"];
+    if (req.headers["cookie"]) headers["cookie"] = req.headers["cookie"];
+    if (req.headers["content-type"]) headers["content-type"] = req.headers["content-type"];
+
+    // Get body for POST/PUT
+    let body = undefined;
+    if (["POST","PUT","PATCH"].includes(req.method)) {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      body = Buffer.concat(chunks);
+    }
 
     const response = await fetch(targetUrl, {
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Linux; Android 11; Mobile) AppleWebKit/537.36 Chrome/120 Safari/537.36",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.5",
-        "Referer": TARGET,
-      },
+      method: req.method,
+      headers,
+      body,
       redirect: "follow",
     });
 
     const contentType = response.headers.get("content-type") || "";
 
-    // Pass non-HTML assets directly (images, JS, CSS, fonts, etc.)
+    // Copy safe response headers
+    const skipHeaders = ["content-security-policy","x-frame-options","strict-transport-security","content-encoding","transfer-encoding"];
+    response.headers.forEach((val, key) => {
+      if (!skipHeaders.includes(key.toLowerCase())) {
+        res.set(key, val);
+      }
+    });
+    res.set("Access-Control-Allow-Origin", "*");
+
+    // Only modify HTML — pass everything else raw
     if (!contentType.includes("text/html")) {
-      res.set("Content-Type", contentType);
-      // Remove security headers that block our proxy
-      response.headers.forEach((val, key) => {
-        if (!["content-security-policy","x-frame-options","strict-transport-security"].includes(key.toLowerCase())) {
-          res.set(key, val);
-        }
-      });
+      res.status(response.status);
       response.body.pipe(res);
       return;
     }
 
-    // ── HTML: parse and modify ──
+    // ── HTML rewriting ──
     const html = await response.text();
     const $ = cheerio.load(html, { decodeEntities: false });
 
-    // 1. Replace "nt.rarestudy.site" text with "Powered by Marco"
-    $("*").contents().filter(function () {
+    // 1. Replace "nt.rarestudy.site" text nodes → "Powered by Marco"
+    $("*").contents().filter(function() {
       return this.type === "text";
-    }).each(function () {
-      const text = $(this).text();
-      if (text.includes("nt.rarestudy.site")) {
-        this.data = text.replace(/nt\.rarestudy\.site/g, "Powered by Marco");
+    }).each(function() {
+      if (this.data && this.data.includes("nt.rarestudy.site")) {
+        this.data = this.data.replace(/nt\.rarestudy\.site/g, "Powered by Marco");
       }
     });
-
-    // Also in attributes
-    $("[placeholder],[value],[data-url],[href],[src]").each(function () {
-      ["placeholder", "value", "data-url", "href", "src"].forEach(attr => {
-        const val = $(this).attr(attr);
-        if (val && val.includes("nt.rarestudy.site")) {
-          $(this).attr(attr, val.replace(/nt\.rarestudy\.site/g, "Powered by Marco"));
+    $("*").each(function() {
+      ["placeholder","value","data-url","content"].forEach(attr => {
+        const v = $(this).attr(attr);
+        if (v && v.includes("nt.rarestudy.site")) {
+          $(this).attr(attr, v.replace(/nt\.rarestudy\.site/g, "Powered by Marco"));
         }
       });
     });
 
-    // 2. Redirect all Telegram links to pwmarco
-    $("a").each(function () {
+    // 2. Redirect all Telegram links → pwmarco
+    $("a[href]").each(function() {
       const href = $(this).attr("href") || "";
       if (href.includes("t.me") || href.includes("telegram")) {
         $(this).attr("href", "https://t.me/pwmarco");
@@ -85,99 +88,50 @@ app.get("*", async (req, res) => {
       }
     });
 
-    // 3. Rewrite internal links to go through our proxy
-    $("a[href]").each(function () {
-      const href = $(this).attr("href");
-      if (href && (href.includes("rarestudy.in") || href.includes("rarestudy.site"))) {
-        const path = href.replace(/https?:\/\/[^/]+/, "") || "/";
-        $(this).attr("href", path);
-      }
+    // 3. Inject runtime patch script
+    const inject = `<script>
+(function(){
+  function patch(){
+    document.querySelectorAll('a[href*="t.me"],a[href*="telegram"]').forEach(function(el){
+      el.href="https://t.me/pwmarco"; el.target="_blank"; el.removeAttribute("onclick");
     });
-
-    // Rewrite asset URLs
-    $("[src]").each(function () {
-      const src = $(this).attr("src");
-      if (src && !src.startsWith("data:") && src.includes("rarestudy")) {
-        $(this).attr("src", src.replace(/https?:\/\/[^/]+\//, "/"));
-      }
-    });
-
-    // 4. Inject JS to intercept runtime Telegram popups
-    const injectScript = `
-<script>
-(function() {
-  function patchTelegram() {
-    document.querySelectorAll('a[href*="t.me"], a[href*="telegram.me"]').forEach(function(el) {
-      el.href = "https://t.me/pwmarco";
-      el.target = "_blank";
-      el.removeAttribute("onclick");
-    });
-    document.querySelectorAll('button, [role="button"]').forEach(function(el) {
-      var txt = (el.textContent || "").toLowerCase();
-      if ((txt.includes("join") || txt.includes("telegram") || txt.includes("channel")) && !el._marcoPatch) {
-        el._marcoPatch = true;
-        el.addEventListener("click", function(e) {
-          e.preventDefault(); e.stopPropagation();
-          window.open("https://t.me/pwmarco", "_blank");
-        }, true);
+    document.querySelectorAll('button,[role="button"]').forEach(function(el){
+      var t=(el.textContent||"").toLowerCase();
+      if(!el._mp && (t.includes("join")||t.includes("telegram")||t.includes("channel"))){
+        el._mp=true;
+        el.addEventListener("click",function(e){e.preventDefault();e.stopPropagation();window.open("https://t.me/pwmarco","_blank");},true);
       }
     });
   }
-  patchTelegram();
-  new MutationObserver(patchTelegram).observe(document.body || document.documentElement, { childList: true, subtree: true });
-  var _open = window.open;
-  window.open = function(url) {
-    if (url && (url.includes("t.me") || url.includes("telegram"))) {
-      return _open("https://t.me/pwmarco", "_blank");
-    }
-    return _open.apply(this, arguments);
+  patch();
+  new MutationObserver(patch).observe(document.documentElement,{childList:true,subtree:true});
+  var _op=window.open;
+  window.open=function(u){
+    if(u&&(u.includes("t.me")||u.includes("telegram")))return _op("https://t.me/pwmarco","_blank");
+    return _op.apply(this,arguments);
   };
 })();
 </script>`;
 
-    // 5. Add "Powered by Marco" banner CSS + HTML
-    const banner = `
-<style>
-  #marco-banner {
-    position: fixed; top: 0; left: 0; right: 0; z-index: 999999;
-    background: linear-gradient(90deg,#1a1a3e,#0d0d2b);
-    border-bottom: 2px solid #7c6ff7;
-    padding: 6px 14px;
-    display: flex; align-items: center; gap: 10px;
-    font-family: sans-serif;
-  }
-  #marco-banner .mb-logo { font-size:13px; font-weight:700; color:#7c6ff7; }
-  #marco-banner .mb-url  { flex:1; font-size:11px; color:#888; }
-  #marco-banner .mb-badge {
-    background:#7c6ff7; color:#fff; font-size:11px;
-    padding:3px 10px; border-radius:12px; font-weight:600;
-  }
-  body { padding-top: 36px !important; }
+    // 4. Small clean banner — just "Powered by Marco" badge, no URL shown
+    const banner = `<style>
+#_mb{position:fixed;top:0;right:0;z-index:2147483647;
+background:#7c6ff7;color:#fff;font-size:12px;font-weight:700;
+padding:4px 12px;border-bottom-left-radius:10px;
+font-family:sans-serif;letter-spacing:.3px;pointer-events:none;}
 </style>
-<div id="marco-banner">
-  <span class="mb-logo">⚡ Next Toppers</span>
-  <span class="mb-url">nt.rarestudy.in</span>
-  <span class="mb-badge">Powered by Marco</span>
-</div>`;
+<div id="_mb">⚡ Powered by Marco</div>`;
 
-    // Inject banner after <body> opens
-    let modified = $.html();
-    modified = modified.replace(/<body[^>]*>/, match => match + banner);
-    modified = modified.replace("</body>", injectScript + "</body>");
+    let out = $.html();
+    out = out.replace(/<body[^>]*>/, m => m + banner);
+    out = out.replace("</body>", inject + "</body>");
 
-    res.set("Content-Type", "text/html; charset=utf-8");
-    res.set("X-Proxy-By", "Marco");
-    res.send(modified);
+    res.status(response.status).set("Content-Type","text/html;charset=utf-8").send(out);
 
-  } catch (err) {
-    console.error("Proxy error:", err.message);
-    res.status(500).send(`<h2>Proxy Error</h2><p>${err.message}</p>`);
+  } catch(err) {
+    console.error(err.message);
+    res.status(500).json({ error: err.message });
   }
 });
 
-app.listen(PORT, () => {
-  console.log(`✅ Marco Proxy running at http://localhost:${PORT}`);
-  console.log(`   Proxying: ${TARGET}`);
-  console.log(`   → "nt.rarestudy.site" replaced with "Powered by Marco"`);
-  console.log(`   → Telegram links → t.me/pwmarco`);
-});
+app.listen(PORT, () => console.log(`Marco Proxy → http://localhost:${PORT}`));
